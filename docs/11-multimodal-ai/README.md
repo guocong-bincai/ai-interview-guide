@@ -2050,6 +2050,7 @@ class ImageQualityEvaluator:
 
 | 日期 | 更新内容 |
 |------|----------|
+| 2026-12-09 | 新增 Q19–Q22（SigLIP vs CLIP对比学习 / Molmo 2 pointing+tracking / VLM幻觉检测 / Early-Middle-Late Fusion），版本 v3.2 → v3.3 |
 | 2026-04-15 | 新增 Q16 Gemma 4（Google DeepMind 2026年4月发布，PLE/Shared KV Cache/MoE架构，端侧多模态突破） |
 | 2026-03-05 | 新增多模态大模型面试题 8 道 |
 
@@ -2269,7 +2270,442 @@ def evaluate_docvqa(documents, questions):
 
 ---
 
-*版本: v3.2 | 更新: 2026-05-09 | by 二狗子 🐕*
+
+---
+
+### Q19: SigLIP vs CLIP：Sigmoid Contrastive Loss 为什么更好？SigLIP 2 新增了什么？
+
+<a href="../../assets/illustrations/11-multimodal-ai/q19-siglip-vs-clip.webp"><img src="../../assets/illustrations/11-multimodal-ai/q19-siglip-vs-clip.webp" alt="CLIP InfoNCE 与 SigLIP Sigmoid Loss 的对比：前者通过 softmax 归一化所有负样本，后者对每对独立做二分类" width="100%"></a>
+
+> 🧠 **图解记忆：** CLIP 用 softmax 让 batch 内竞争归一化，SigLIP 用 sigmoid 让每对独立二分类——不竞争、更灵活、开放词汇友好。
+
+<details>
+<summary>💡 答案要点</summary>
+
+**SigLIP = Sigmoid Loss for Language-Image Pre-training（Google DeepMind）**
+
+**核心区别：损失函数设计**
+
+| 维度 | CLIP | SigLIP |
+|------|------|--------|
+| **损失类型** | InfoNCE（softmax-based） | Binary Cross-Entropy（sigmoid-based） |
+| **负样本处理** | batch 内所有样本互相竞争归一化 | 每对图像-文本独立做二分类，互不影响 |
+| **温度参数** | 固定或可学习 | 可学习温度 + 可学习偏置 |
+| **开放词汇** | 需要 prompt 模板 ensemble | 原生支持，无需 prompt |
+| **训练稳定性** | 大 batch 必需（32K+） | 对小 batch 也稳定 |
+| **推理性能** | 相当 | 在小分辨率和稠密特征上更强 |
+
+**SigLIP 的损失函数详解：**
+
+```python
+# CLIP InfoNCE 损失（简化）
+def clip_loss(v, t):
+    # v: [B, D], t: [B, D]
+    sim = (v @ t.T) / tau  # [B, B] - batch内两两比较
+    labels = torch.arange(B)
+    loss = cross_entropy(sim, labels) + cross_entropy(sim.T, labels)
+    # 问题：正样本必须在 batch 内；负样本分布受其他样本影响
+
+# SigLIP Sigmoid 损失
+def siglip_loss(v, t):
+    # v: [B, D], t: [B, D]
+    sim = (v @ t.T) / tau + bias  # [B, B]
+    y = torch.eye(B)  # 对角线为1（匹配对），非对角线为0
+    loss = bce_with_logits(sim, y).mean()
+    # 优势：每个样本对独立优化，不依赖batch内竞争
+```
+
+**为什么 Sigmoid 比 Softmax 好？**
+
+**1. 解耦嵌入分布：**
+```
+Softmax（CLIP）：
+  P(匹配) = exp(sim_ii) / Σ_j exp(sim_ij)
+  → 所有 sim_ij 之和被约束为常数
+  → 如果一个匹配变高，其他必须压低
+
+Sigmoid（SigLIP）：
+  P(i匹配j) = σ(sim_ij)
+  → 每对独立预测，不受其他对影响
+  → 可以同时让多个正样本都接近1
+```
+
+**2. 开放词汇友好：**
+```
+CLIP Zero-shot：
+  候选类别写成提示词 → 需构造大量 prompt template
+  "a photo of a cat", "a photo of a large cat", ...
+  → 80个模板ensemble平均
+
+SigLIP：
+  直接用类别名称编码，不需要prompt模板
+  → 因为sigmoid不强制batch内归一化
+  → 开放词汇检索效果更好
+```
+
+**3. 小batch也能训练：**
+```
+CLIP需要32768的大batch才能有足够的负样本
+SigLIP可以用较小的batch达到相当效果
+→ 降低训练硬件要求
+```
+
+**SigLIP 2（2025年发布）新增能力：**
+
+| 新增项 | 说明 | 效果 |
+|--------|------|------|
+| **Captioning Loss** | LocCa-style decoder在patch grid上做全局/本地caption | 从纯对齐变成理解+生成 |
+| **Mask Prediction** | 随机mask部分patch让模型预测 | 类似MAE，提升视觉表示 |
+| **Self-Distillation** | EMA teacher-student回归，局部/patch表示蒸馏 | 更dense的语义空间 |
+| **Multilingual** | WebLI数据集109种语言 | 非英语对齐大幅提升 |
+| **De-biasing** | 性别、职业偏见矫正 | 公平性指标改善 |
+| **Localization Heads** | 定位辅助头（bbox/pointing） | 空间理解能力增强 |
+
+**数据规模对比：**
+
+| 模型 | 数据量 | 语言能力 |
+|------|--------|----------|
+| CLIP ViT-L/14 | 4亿图文对 (LAION-400M) | 英文为主 |
+| SigLIP-SO-400M | 12亿图文对 (Laion-COCO等) | 英文 |
+| SigLIP 2 | 109亿图文对 (WebLI) | 109种语言 |
+
+**面试话术：**
+> "SigLIP 的核心创新是用 sigmoid loss 替代 CLIP 的 softmax contrastive loss。CLIP 是 batch 内竞争归一化，需要一个正样本要牺牲其他负样本；SigLIP 对每对独立二分类，不强制归一化。这让 SigLIP 在开放词汇场景下表现更好，小 batch 也能训练。SigLIP 2 更进一步：加了 captioning decoder、masked prediction、自蒸馏、109 种语言支持和去偏训练——从纯对齐模型变成了理解+生成的多模态底座。Google 2026 年的 Gemini 系列底层就用了 SigLIP 的思想。"
+
+</details>
+
+---
+
+### Q20: Molmo 2 的核心架构是什么？Image Pointing 和 Video Tracking 如何工作？
+
+<a href="../../assets/illustrations/11-multimodal-ai/q20-molmo2-pointing-tracking.webp"><img src="../../assets/illustrations/11-multimodal-ai/q20-molmo2-pointing-tracking.webp" alt="Molmo 2 双阶段训练：caption+pointing预训练后用多模态SFT微调，轻量connector连接视觉token与LLM" width="100%"></a>
+
+> 🧠 **图解记忆：** Molmo 2 不靠级联组件，而是用轻量 connector 把视觉 token 和时序信息交织送入 LLM，跨帧自注意力让它在 pointing/tracking 上超越大得多的竞品。
+
+<details>
+<summary>💡 答案要点</summary>
+
+**Molmo 2 = Allen Institute for AI 开源多模态模型家族（2025年12月发布）**
+
+**架构特点：**
+
+```
+┌──────────────────────────────────────────────────────┐
+│                   Molmo 2 架构                        │
+├──────────────────────────────────────────────────────┤
+│                                                       │
+│  Vision Encoder (ViT)                                │
+│      ↓                                               │
+│  Visual Tokens (patches per frame)                    │
+│      ↓                                               │
+│  Lightweight Connector                                 │
+│      - interleaves visual tokens                       │
+│        with timestamps, image indices, text             │
+│      ↓                                               │
+│  Language Model Backbone                               │
+│      - Qwen 3 或 Olmo                                  │
+│      - 共享注意力 across 视觉+文本tokens                │
+│      ↓                                               │
+│  Generated Response                                    │
+│      - caption / QA answer                             │
+│      - pointing coordinates                            │
+│      - tracking trajectory                             │
+└──────────────────────────────────────────────────────┘
+```
+
+**Image Pointing（图像指点）机制：**
+
+```python
+# Pointing 任务示例
+# 用户问："请指出图中猫的位置"
+# 模型输出：bbox坐标 [x_min, y_min, x_max, y_max]
+
+# 训练方式：将bbox作为特殊token直接写入文本序列
+# <bbox_2d>120,80,340,560</bbox_2d>
+
+# 模型学习到从visual tokens到spatial坐标的映射
+# 本质是在LLM的token space中编码位置信息
+```
+
+**Video Tracking（视频追踪）技术细节：**
+
+```python
+# 视频输入处理
+# 1. 采样：最多128帧，≤2fps
+# 2. ViT编码：每帧产生patch tokens
+# 3. Patch Pooling：3×3窗口池化，降维压缩
+# 4. Connector：插入时间戳+帧索引，交织入文本序列
+# 5. Cross-frame Attention：不同帧的visual tokens可以互相attention
+
+关键点：
+- 不自限于单帧内的attention
+- 跨帧token双向可见
+- 这使得跟踪同一物体在不同帧的出现成为可能
+```
+
+**两阶段训练：**
+
+| 阶段 | 数据配比 | 目标 |
+|------|---------|------|
+| **预训练** | 60% caption + 30% pointing + 10% NLP | 视觉编码器与LLM的对齐和grounding |
+| **SFT** | 多模态混合（caption/QA/pointing/tracking/NLP） | 真实交互能力和泛化 |
+
+**训练策略亮点：**
+- 同类别采样率按经验实验调优
+- 数据集大小按平方根比例抽样，防止大数据集垄断训练
+- 手动调整避免合成数据过度代表
+- 仅看关键帧（≤2fps）而非完整 footage，效率更高
+
+**性能对比（2026年 benchmark）：**
+
+| 能力 | Molmo 2 8B | Gemini 3（闭源） | GPT-4o（闭源） |
+|------|-----------|------------------|----------------|
+| **视频追踪** | ✅ SOTA | 次之 | 次之 |
+| **Image Reasoning** | 超8B参数量级竞品 | 较强 | 较强 |
+| **Multi-image** | 强（cross-attention） | 强 | 中等 |
+| **参数量** | 8B / 4B / 1B | 更大 | 更大 |
+| **开源** | ✅ Openweight | ❌ 闭源 | ❌ 闭源 |
+| **训练数据** | 9.19M videos | 72.5M videos | 更多 |
+
+**面试话术：**
+> "Molmo 2 的关键突破在于 lightweight connector + cross-frame attention。它不用复杂的级联系统——一个 ViT 编码器产出 visual tokens，经过简单 connector 和 timestamp interleaving 后送入 Qwen 3/Olmo backbone。最核心的工程选择是允许不同帧的 visual tokens 互相 attention，这让它能在只有8B参数的情况下在 video tracking 上超过 Gemini 3。它的两阶段训练也很聪明：60% caption + 30% pointing + 10% NLP 的预训练配比保证了 grounding 能力不被语言淹没。"
+
+</details>
+
+---
+
+### Q21: VLM 幻觉怎么检测和缓解？POPE、GroundCount 等基准各测什么？
+
+<a href="../../assets/illustrations/11-multimodal-ai/q21-vlm-hallucination.webp"><img src="../../assets/illustrations/11-multimodal-ai/q21-vlm-hallucination.webp" alt="VLM 幻觉检测从基准评测、解码时干预到外部工具校验的分层缓解体系" width="100%"></a>
+
+> 🧠 **图解记忆：** VLM 幻觉不是单一问题——属性误报、数量错误、时序混淆各有成因；缓解方案也要分层：基准先测准、解码时做干预、生产环境加验证。
+
+<details>
+<summary>💡 答案要点</summary>
+
+**VLM 幻觉的类型：**
+
+| 类型 | 说明 | 示例 |
+|------|------|------|
+| **Object Hallucination** | 声称存在但不存在的物体 | 图中有3辆车，模型说有4辆 |
+| **Attribute Hallucination** | 颜色/形状/材质等属性错误 | 红灯说成绿灯 |
+| **Compositional Hallucination** | 关系/组合描述错误 | "穿红衣服的人在骑蓝色自行车" |
+| **Temporal Hallucination** | 视频中事件顺序颠倒 | 先开枪后拔枪说成反过来 |
+| **Counting Hallucination** | 计数错误（最常见） | 实际5个人说7个 |
+
+**主流评测基准：**
+
+**1. POPE（Predictive Object Pair Evaluation）：**
+```
+测试内容：给一张图，判断陈述是否正确
+- Random 模式：随机采样的true/false陈述
+- Adversarial 模式：精心设计的难例（对抗攻击）
+- Popular 模式：针对流行数据集偏差
+
+评分：F1 Score（综合精确率和召回率）
+2025年best F1 ≈ 84.9 → 2026年 best F1 ≈ 90.5（Adversarial）
+```
+
+**2. GroundCount（计数幻觉专项）：**
+```
+测试方法：结合ODM（对象检测模型）对VLM进行外部校准
+流程：
+  1. ODM检测图中所有对象及bbox
+  2. 提取对应区域的ROI特征
+  3. 交叉验证VLM的回答
+  4. 修正计数类幻觉
+
+效果：计数准确率从~70%提升到~90%+
+```
+
+**3. MMVP（Multimodal Veridicality Proof）：**
+```
+测试内容：VLM回答的事实正确性
+难度：从22.7%到58%不等（取决于基线模型）
+```
+
+**4. HaloQuest（生成式幻觉评测）：**
+```
+规模：7.7K+复杂视觉场景
+特点：合成图像 + 开放结束问题
+结果：当前开源VLM低于36%准确率
+```
+
+**缓解策略三件套：**
+
+| 策略 | 时机 | 方法 |
+|------|------|------|
+| **Decoding-time Intervention** | 解码时 | Causal-Grounded Dual-Path Attention：分离因果路径和直觉路径 |
+| **Fine-tuning Against Hallucination** | 训练时 | 使用反事实数据训练，显式惩罚幻觉输出 |
+| **External Verification** | 生产时 | GroundCount式：调用ODM/Captioner做二次验证 |
+
+**2026年新进展：**
+- **VCGD**（AAAI 2026）：Visual Clue Guided Decoding——用caption model引导解码，缓解幻觉
+- **Envision Attend Respond**（CVPR 2026）：反事实幻觉缓解，随机遮蔽部分图像区域测试鲁棒性
+- **TriCD**：隔离幻觉 + 组合作品幻觉检测
+
+**生产部署推荐方案：**
+```python
+def hallucination_safe_answer(vlm, external_validator, question, image):
+    # 第一次猜测
+    response = vlm.generate(question, image)
+    
+    # 外部验证（可选）
+    validated_response = external_validator.verify(response, image)
+    
+    if validated_response.confidence > threshold:
+        return validated_response.answer
+    else:
+        return f"我无法确定，置信度{validated_response.confidence:.2f}较低"
+```
+
+**面试话术：**
+> "VLM 幻觉在2026年是热点中的热点。POPE测物体幻觉、GroundCount测计数幻觉、HaloQuest测复杂场景下的生成幻觉。缓解方案有三条路：一是解码时干预——像VCGD用caption model引导解码；二是训练时用反事实数据对抗幻觉；三是生产环境加一层外部验证。我的建议是先跑baseline测自己业务数据的幻觉率，再根据类型选方案：object幻觉用intervention，counting幻觉用external verification，compositional幻觉考虑fine-tuning。"
+
+</details>
+
+---
+
+### Q22: Early Fusion、Middle Fusion 和 Late Fusion 有什么区别？各自适合什么场景？
+
+<a href="../../assets/illustrations/11-multimodal-ai/q22-fusion-strategies.webp"><img src="../../assets/illustrations/11-multimodal-ai/q22-fusion-strategies.webp" alt="Early/Middle/Late Fusion 三种融合范式通过不同的模态合并深度在网络中的位置实现不同的表达能力" width="100%"></a>
+
+> 🧠 **图解记忆：** Early在中枢前拼起来（最简单）、Middle在中间层交换信息（最常用）、Late在决策后投票（最灵活）——选哪个取决于模态互补程度和计算预算。
+
+<details>
+<summary>💡 答案要点</summary>
+
+**三大融合范式的核心差异：**
+
+| 维度 | Early Fusion | Middle Fusion | Late Fusion |
+|------|-------------|---------------|-------------|
+| **融合位置** | 输入层（原始数据拼接） | 隐藏层（中间表示融合） | 输出层（最终决策聚合） |
+| **复杂度** | 最低 | 中等 | 较高 |
+| **模态依赖** | 强耦合（不能处理缺失模态） | 可建模模态间交互 | 弱耦合（模态独立处理） |
+| **代表性模型** | 原始像素+文字拼接输入 | CLIP/BLIP/LLaVA | 多模型集成/Vote Ensemble |
+
+**Early Fusion（早期融合）：**
+```
+原始数据 → [模态1原始数据][模态2原始数据] → 单模型统一处理
+
+优点：
+- 结构简单
+- 端到端训练
+- 模态间信息共享最充分
+
+缺点：
+- 需要模态严格对齐
+- 无法处理缺失模态
+- 计算量大（所有模态一起过整个网络）
+
+适用场景：
+- 模态高度对齐且同步（如RGB+Depth深度图）
+- 实时性要求不高
+- 模态缺失概率极低
+
+经典案例：
+- 原始RGB图像+光流拼接后进入ConvNet
+- EEG信号+EEG频谱图拼接后进入RNN
+```
+
+**Middle Fusion（中期融合/跨模态融合）— 工业界主流：**
+```
+模态1 → Encoder1 ──┐
+                    ├─ 交叉注意力/门控机制 ── 联合表示 ── Decoder ── 输出
+模态2 → Encoder2 ──┘
+
+优点：
+- 每个模态有独立的encoder（可以先预训练！）
+- 交叉注意力能建模模态间细粒度交互
+- 可以容忍某个模态缺失（只需提供该模态的特征）
+
+缺点：
+- 交叉注意力计算开销大
+- 需要精心调融合策略
+
+适用场景：
+- 图文理解（CLIP: ViT encoder + Text encoder + 投影层）
+- 视觉问答（BLIP: Image encoder + Cross-attention + Text decoder）
+- 绝大多数现代VLM
+
+经典架构模式：
+- Cross-Attention Fusion（BLIP）
+- Additive Projection（LLaVA项目层）
+- Concatenation + MLP（多数ViT-based多模态）
+- Gate/Modulation（FiLM-style条件调制）
+```
+
+**Late Fusion（晚期融合/决策级融合）：**
+```
+模态1 → 模型1 → 预测1
+模态2 → 模型2 → 预测2
+           ↓
+         Weighted Vote / Max / Stack → 最终输出
+
+优点：
+- 最灵活（每个模态用不同架构）
+- 天然支持缺失模态
+- 可以并行训练各分支
+
+缺点：
+- 丢失模态间底层交互信息
+- 精度通常低于middle fusion
+- 需要设计投票/加权策略
+
+适用场景：
+- 异构模态（如音频+文本分类，两者结构完全不同）
+- 模态缺失频繁的场景
+- 各模态已有成熟预训练模型的迁移场景
+```
+
+**选择策略：**
+
+| 情况 | 推荐方案 |
+|------|---------|
+| 模态天然对齐（RGB+Depth） | Early Fusion |
+| 模态独立但互补（图+文） | Middle Fusion ← 最常用 |
+| 模态异构且可能缺失（语音+文本+图像） | Late Fusion |
+| 追求极致精度不计成本 | Middle + Ensemble（中层融合+集成投票） |
+| 低延迟需求 | Late Fusion（可并行推理） |
+| 资源受限 | Late Fusion + 量化 |
+
+**生产实践中的常见套路：**
+```python
+# 实战中最常见的混合方案：中层融合（跨注意力）+ 晚期集成
+class HybridFusionModel:
+    def __init__(self):
+        self.image_encoder = CLIPVisionEncoder()
+        self.text_encoder = CLIPTextEncoder()
+        # 中层：cross-attention融合
+        self.cross_attn = nn.MultiheadAttention(dim, num_heads=8)
+        # 晚期：单独通道也保留决策
+        self.image_classifier = ClassificationHead(image_dim)
+        self.text_classifier = ClassificationHead(text_dim)
+
+    def forward(self, image, text):
+        img_emb = self.image_encoder(image)
+        txt_emb = self.text_encoder(text)
+        
+        # 中层融合
+        fused = self.cross_attn(img_emb, txt_emb, txt_emb)
+        fused_pred = self.classification_head(fused.mean(dim=1))
+        
+        # 晚期分支
+        img_pred = self.image_classifier(img_emb)
+        txt_pred = self.text_classifier(txt_emb)
+        
+        # 集成
+        final = 0.5 * fused_pred + 0.25 * img_pred + 0.25 * txt_pred
+        return final
+```
+
+**面试话术：**
+> "融合就是多模态系统如何'拼在一起'的问题。Early Fusion最简单但在输入层就拼死，缺一个模态整个系统就废了。Middle Fusion是目前工业界主流——每个模态有自己的encoder，再通过cross-attention在中间层交换信息，既可以预训练也可以容忍缺失。Late Fusion最灵活，各模态各自出结论再投票。实际项目中我会优先试Middle Fusion（比如用cross-attention），因为精度最高；如果模态确实很异构或缺失严重，就用Late Fusion。"
+
+</details>
+
+
+*版本: v3.3 | 更新: 2026-12-09 | by 二狗子 🐕*
 
 ---
 
