@@ -3852,6 +3852,664 @@ print(f\"Sparsity: {sparsity:.4f} ({sparsity*100:.2f}% of full)\")
 
 ---
 
+### Q40: Lost-in-the-Middle 现象是什么？为什么长上下文模型会"中间丢失"？
+
+<p align="center"><a href="../../assets/illustrations/04-transformer-architecture/q40-lost-in-middle.webp" width="600" alt="Lost in Middle动漫知识图：注意力分布在首尾强、中间弱，导致模型忽略序列中段的关键信息">
+<img src="../../assets/illustrations/04-transformer-architecture/q40-lost-in-middle.webp" width="600" alt="Lost in Middle动漫知识图：注意力分布在首尾强、中间弱，导致模型忽略序列中段的关键信息"></a></p>
+<p align="center"><sub>🧠 图解记忆：开头和结尾看得清，中间那段被忽略了——这就是 Lost-in-the-Middle；点击图片可查看原图。</sub></p>
+
+<details>
+<summary>💡 答案要点</summary>
+
+**Lost-in-the-Middle = 长文本中，模型能很好地回答与首尾段落相关的问题，但严重遗漏位于序列中间段的关键信息。**
+
+```
+论文：Kamradt (2023) "Lost in the Middle: How Language Models Use Long Contexts"
+测试方法：
+  在 prompt 中插入一个事实（正确或错误）到不同位置
+  然后问："Who is [国家] 的首都？"
+  观察模型是否正确引用了该事实
+
+结果：
+  位置    准确率
+  ┌───────┬──────────┐
+  │ 开头   │   ~80%   │
+  │ 中间   │   ~40%   │ ← 显著下降
+  │ 结尾   │   ~75%   │
+  └───────┴──────────┘
+  → 首尾效应（Recency + Primacy bias）非常明显
+```
+
+**根本原因：**
+
+```
+自回归生成时的注意力模式：
+  当模型需要预测第 t 个 token 时，它计算的是 Q_t 与 K_1..K_t 的点积。
+
+关键发现：
+  - Q 对最近位置的注意力权重最大（recency bias）
+  - Q 对第一个位置的注意力权重也相对较强（primacy bias）
+  - 中间位置的注意力权重被"挤压"了
+
+这是因为 causal mask + softmax 归一化的数学特性导致的
+并非实现 bug，而是架构本身的注意力分布问题
+```
+
+```
+直观理解：softmax 的"winner takes most"效应
+  最后几十个位置的和 ≈ 60-70%，开头几个 ≈ 15-20%
+  中间 900+ 个 token 只分到不到 15% 的注意力总权重！
+```
+
+**缓解策略：**
+
+| 方法 | 思路 | 效果 | 代价 |
+|------|------|------|------|
+| **重排序（Re-rank）** | 把关键信息移到首尾 | 简单有效 | 需预先知道哪些重要 |
+| **检索增强（RAG）** | 只注入最相关的片段 | 大幅降低长度依赖位置 | 增加检索开销 |
+| **循环注意力（Hyena/RWKV）** | 不依赖 attention 强度做检索 | 无位置偏差 | 工程复杂度增加 |
+| **Performer/Linformer** | 用核近似替代 softmax，注意力分布更均匀 | 理论上更公平 | 质量有折损 |
+| **DeepSeek 的 RoPE 改进** | 更好的外推能力让模型更均匀地关注全文 | 部分改善 | 非完全解决 |
+
+**面试话术：**
+> "Lost-in-the-Middle 是因果自回归模型的固有缺陷——softmax 注意力天然偏向最近和最先出现的 token，中间部分被挤压。缓解方法分两类：一是避免（RAG 减少需要记住的长度），二是技术层面优化（重排信息位置、换注意力机制）。2026 年的生产系统普遍靠 RAG 来规避这个问题，而不是试图完美修复。"
+
+**⭐ 面试加分项：**
+- 能解释为什么 causal mask + softmax 会导致 recency bias
+- 知道 Kamradt (2023) 的实验设计和数据
+- 理解为什么这不是 bug 而是架构设计的结果
+- 能对比不同缓解策略的 trade-off
+
+</details>
+
+---
+
+### Q41: Temperature、Top-P 和 Top-K 采样参数的数学原理和交互关系是什么？
+
+<p align="center"><a href="../../assets/illustrations/04-transformer-architecture/q41-sampling-params.webp" width="600" alt="温度参数与采样动漫知识图：温度重新缩放概率分布，Top-P 截断尾部累积概率，Top-K 限制候选词数量">
+<img src="../../assets/illustrations/04-transformer-architecture/q41-sampling-params.webp" width="600" alt="温度参数与采样动漫知识图：温度重新缩放概率分布，Top-P 截断尾部累积概率，Top-K 限制候选词数量"></a></p>
+<p align="center"><sub>🧠 图解记忆：温度改变形状，Top-P 剪尾巴，Top-K 掐边缘；点击图片可查看原图。</sub></p>
+
+<details>
+<summary>💡 答案要点</summary>
+
+**这三个参数控制 LLM 的随机性（stochasticity），直接影响输出的创造力和一致性平衡。**
+
+```
+核心流程：
+  logits → (除以 temperature) → softmax → 概率分布 → (可选 Top-K / Top-P 过滤) → 采样
+
+原始公式：
+  p_i = exp(z_i / T) / Σ_j exp(z_j / T)
+  
+  其中 z_i 是模型输出的 logit，T 是 temperature
+```
+
+**Temperature（温度）——控制概率分布的"锐度"：**
+
+```
+T < 1: 放大差异，使概率分布更尖锐 → 更确定、更可重复
+T = 1: 保持原样
+T > 1: 缩小差异，使概率分布更平缓 → 更随机、更有创造性
+
+极端情况：
+T → 0: argmax（贪心解码）
+T → ∞: uniform（完全随机）
+
+示例：三个候选词的 logits=[3.0, 1.0, 0.5]
+T=0.01: [0.977, 0.023, 0.001] → 几乎必定选第一个
+T=1.0:  [0.857, 0.108, 0.035]
+T=2.0:  [0.574, 0.233, 0.193] → 更分散
+T=10.0: [0.370, 0.330, 0.300] → 几乎均匀
+```
+
+**Top-K ——从最大的 K 个候选中采样：**
+
+```
+保留概率最大的 k 个 token，其余设为 -inf
+
+Top-K = 1: 等价于 greedy decoding（argmax）
+Top-K = 50: 常见默认值，兼顾多样性和质量
+```
+
+**Top-P (Nucleus Sampling) ——按累积概率截断尾部：**
+
+```
+保留最小数量的 token，使其累积概率 ≥ p
+Top-P = 0.9: 始终选择累积概率≥90%的最小候选集
+动态适应：如果前几个token概率很高 → 候选集很小
+           如果概率很分散 → 候选集很大
+```
+
+**三者的交互关系——最容易踩坑的地方！**
+
+```
+❌ 常见的错误用法：同时设 Top-K=50 且 Top-P=0.9
+问题：两个过滤器可能互相冲突
+  场景1: Top-K 保留了 50 个低频 token，但它们加起来才 30% 概率
+      → Top-P 会把它们全删掉 → 退化为只选高概率的几个
+  场景2: Top-P 选了 200 个 token 达到 90%，但 Top-K 强制裁到 50
+      → 可能裁掉了合理的高概率 token
+
+✅ 推荐实践：
+  方案A: Temperature + Top-P（互补，不会冲突）
+  方案B: Temperature + Top-K（也可以，但要理解两者都在控制同一件事）
+  ❌ 尽量避免: Top-K + Top-P 同时生效（除非你有明确的调参需求）
+```
+
+```
+组合效果速查表：
+
+Greedy (T=0, no filter):     最确定  | 每次相同  | 创造力≈0
+T=0.7 + Top-P=0.9:            平衡    | 有些变化  | 创造力=中  (最常见)
+T=1.0 + Top-K=50:             多样    | 较多变化  | 创造力=高
+T=1.5 + Top-P=0.95:           高创造  | 变化大    | 创造力=高  | 风险: 幻觉↑
+T=0.0 + Top-K=1:              固定    | 完全一致  | 创造力=0
+```
+
+**为什么不能只用 Greedy Decoding？**
+
+```
+Greedy Decoding 的核心问题：局部最优 ≠ 全局最优
+  贪心逐字选 ≠ 全局最优路径
+  Beam Search 尝试了 N 条候选路径取最佳，但有 OOM 风险和大 batch 不可行
+  采样（带温度控制）是性价比最高的折中
+```
+
+**面试话术：**
+> "Temperature 本质上是缩放 logits 后重算概率分布——低温让分布更集中（确定性高），高温让它更分散（多样性高）。Top-P 动态保留累积概率达标的最小词集，Top-K 固定保留最大的 K 个。三者不要同时混用，推荐 Temperature + Top-P 组合。工业界最常见的配置是 T=0.7, Top-P=0.9，在质量和创造性之间取得了很好的平衡。"
+
+**⭐ 面试加分项：**
+- 能用数学公式描述 Temperature 如何改变 softmax 输出
+- 理解为什么 Top-K 和 Top-P 同时使用可能产生冲突
+- 知道 Beam Search vs Greedy vs Sampling 的本质 trade-off
+- 能解释不同配置对"创造力 vs 准确性"的影响曲线
+
+</details>
+
+---
+
+### Q42: DPO（直接偏好优化）相比 PPO/RLHF 的优势和不足是什么？2026 年主流做法是什么？
+
+<p align="center"><a href="../../assets/illustrations/04-transformer-architecture/q42-dpo-vs-prompting.webp" width="600" alt="DPO vs RLHF动漫知识图：PPO需要奖励模型加ref model双路对比训练复杂度高，DPO直接优化偏好损失简化管线">
+<img src="../../assets/illustrations/04-transformer-architecture/q42-dpo-vs-prompting.webp" width="600" alt="DPO vs RLHF动漫知识图：PPO需要奖励模型加ref model双路对比训练复杂度高，DPO直接优化偏好损失简化管线"></a></p>
+<p align="center"><sub>🧠 图解记忆：RLHF 三步走（奖励训练→PPO优化→对齐），DPO一步到位（直接比较偏好）；点击图片可查看原图。</sub></p>
+
+<details>
+<summary>💡 答案要点</summary>
+
+**DPO 的核心创新：不需要显式的奖励模型，直接用偏好数据端到端优化策略模型。**
+
+```
+传统 RLHF 三步流程：
+  1. SFT（监督微调）：人类标注数据 → 初版模型
+  2. RM（奖励建模）：对每对输出打分 (chosen > rejected) → 奖励模型
+  3. PPO（近端策略优化）：用奖励模型反馈 → 微调语言模型
+  
+  训练复杂度：需要维护 SFT模型 + RM模型 + Policy模型（3个模型）
+  PPO 的难点：reward scaling 不稳定、KL 散度约束难调节、收敛困难
+
+DPO 一行公式（简化）：
+  L_DPO = -log σ( β · log(pθ(y_w|x)/p_sft(y_w|x)) - β · log(pθ(y_l|x)/p_sft(y_l|x)) )
+  
+  其中 y_w 是人类偏好的输出，y_l 是被拒绝的输出
+  β 控制偏离 SFT 参考模型的惩罚力度
+  核心洞察：Reward Model 可以被解析消去 → 直接优化策略
+```
+
+**DPO vs PPO/RLHF 详细对比：**
+
+```
+┌────────────────┬──────────────────────┬──────────────────────┐
+│                │       PPO/RLHF       │         DPO          │
+├────────────────┼──────────────────────┼──────────────────────┤
+│ 需要的模型数    │ 3 个 (SFT+RM+Policy) │ 2 个 (SFT+Policy)    │
+│ 训练稳定性      │ ⭐⭐ 较差（PPO震荡）  │ ⭐⭐⭐⭐ 较好          │
+│ 实现复杂度      │ ⭐⭐ 非常复杂          │ ⭐⭐⭐ 简单            │
+│ 需要 rollout    │ ✅ 必须               │ ❌ 不需要             │
+│ 推理延迟        │ Policy 本身不变       │ Policy 本身不变       │
+│ 数据量要求      │ 较小（在线学习可增补） │ 较大（纯离线）        │
+│ 可控性          │ KL约束可调           │ β 参数调节单一        │
+│ 工业采用        │ Claude 2 等早期版本   │ Llama-3、Mistral、   │
+│                │                      │ Qwen、Gemma 后续版本  │
+└────────────────┴──────────────────────┴──────────────────────┘
+```
+
+**DPO 的理论推导（面试常考）：**
+
+```
+从奖励模型出发：
+  r_phi(x,y) = β · log(pφ(y|x)/p_ref(y|x))    ← 奖励模型的定义式
+
+PPO 优化目标：
+  max E[r(x,y)] - β · KL(pθ || p_ref)
+
+将奖励模型代入 KL 散度项后，经过数学化简（详见 Rafailov et al. 2023）：
+  最终得到一个不需要显式奖励模型的闭式损失函数
+
+这就是 DPO 损失函数的来源：
+  它本质上是在优化"偏好输出的对数概率减去参考模型的对数概率"
+  的差值，通过 sigmoid 将其转化为二分类形式
+
+PyTorch 简化实现：
+  pi_logratios = policy_chosen_logps - policy_rejected_logps
+  ref_logratios = ref_chosen_logps - ref_rejected_logps
+  logits = pi_logratios - ref_logratios
+  losses = -F.logsigmoid(beta * logits).mean()
+```
+
+**DPO 的已知问题和变体：**
+
+| 问题 | 说明 | 解决方案 |
+|------|------|----------|
+| **Preference reversal** | 模型学会"迎合标注偏好"而非真正对齐 | IPO / ODPO |
+| **β 敏感性** | β 取值影响极大，需反复调参 | ORPO / SimPO |
+| **数据质量依赖** | 劣质偏好数据直接导致模型退化 | 自动评分生成偏好数据 |
+| **过度正则化** | 大 β 下模型退化到 SFT 行为 | 自适应 β / 多轮 DPO |
+
+**2026 年的趋势：**
+
+```
+企业级管线演进：
+  Phase 1: DPO on human preference data
+  Phase 2: Iterative DPO (model generates → label → retrain)
+  Phase 3: Online DPO with verification signals
+  Phase 4: GRPO (Group Relative Policy Optimization, DeepSeek-R1)
+           → 不需要 pairwise preference，只需要组内排名
+  
+实际选择：
+  - 小规模团队 → DPO（最简单，效果够用）
+  - 追求极致对齐 → PPO/DPO 混合或多轮迭代
+  - 推理模型（如 R1）→ GRPO + Verifier
+```
+
+**面试话术：**
+> "DPO 的最大价值是把 RLHF 的三步流程压缩成两步——消除了奖励模型训练的额外阶段。它的核心数学洞察是可以从 PPO 目标中解析地消去奖励模型，得到只需策略模型和参考模型的闭式损失。缺点是它对偏好数据质量高度敏感，且只有一个 β 超参调节。2026 年大多数公司先用 DPO 打底，再根据需要用 PPO 微调或用 GRPO 进阶。"
+
+**⭐ 面试加分项：**
+- 能写出 DPO 损失函数的数学形式并解释每个符号的含义
+- 理解为什么 DPO 不需要 reward model 也能做强化学习
+- 知道 DPO 的主要缺陷（偏好反转、β 敏感）
+- 了解 GRPO 等 2026 年新算法如何解决 DPO 的遗留问题
+
+</details>
+
+---
+
+### Q43: Prompt Caching 与 Prefix Caching 和 KV Cache 的区别是什么？为什么 AI API 服务要引入 Prompt Caching？
+
+<p align="center"><a href="../../assets/illustrations/04-transformer-architecture/q43-prompt-caching.webp" width="600" alt="提示缓存动漫知识图：KV Cache 缓存已生成token的状态，Prefix Caching跨请求复用前缀tokens的KV，Prompt Caching在API层复用用户消息">
+<img src="../../assets/illustrations/04-transformer-architecture/q43-prompt-caching.webp" width="600" alt="提示缓存动漫知识图：KV Cache 缓存已生成token的状态，Prefix Caching跨请求复用前缀tokens的KV，Prompt Caching在API层复用用户消息"></a></p>
+<p align="center"><sub>🧠 图解记忆：三层缓存各司其职——KV Cache 管单请求流式生成，Prefix Caching 跨请求共享前缀，Prompt Caching 在业务层省掉重复传输；点击图片可查看原图。</sub></p>
+
+<details>
+<summary>💡 答案要点</summary>
+
+**这是三种不同层级、不同目的"缓存"概念，容易混淆但各有明确的应用场景。**
+
+```
+┌─────────────────────────────────────────────────────────────┐
+│                  三种缓存的关系                              │
+├─────────────────────────────────────────────────────────────┤
+│                                                             │
+│  Layer 1: Prompt Caching (API / Application Layer)         │
+│  目的：避免客户端反复发送相同的系统提示/文档                 │
+│  谁来做：OpenAI/Claude/其他 API 平台                        │
+│  节省：网络带宽 + Token计费成本                              │
+│                                                             │
+│  Layer 2: Prefix Caching (Inference Engine / vLLM)         │
+│  目的：多个请求有相同前缀时，复用已计算的 KV Cache            │
+│  谁来做：vLLM / TensorRT-LLM / SGLang                       │
+│  节省：Prefill 计算时间 + GPU compute                       │
+│                                                             │
+│  Layer 3: KV Cache (Model Internal - Auto-regressive Gen)  │
+│  目的：自回归生成时缓存每一步的 K,V，避免重新计算             │
+│  谁来做：所有 LLM 推理引擎                                   │
+│  节省：Decode 阶段的重复计算（但仍然是 O(n²) 访存瓶颈）      │
+│                                                             │
+└─────────────────────────────────────────────────────────────┘
+```
+
+**KV Cache（基础层）——我们已经讨论过：**
+
+```
+适用场景：单个请求内部的自回归生成
+工作方式：缓存已生成 token 的 K,V 矩阵
+缓存粒度：Sequence-level，独立于其他请求
+局限：新请求来了就得从头开始（除非 prefix match）
+```
+
+**Prefix Caching（推理引擎层）——新一代推理系统的核心优化：**
+
+```
+适用场景：批量请求中有公共前缀（比如相同的 system prompt）
+工作方式：识别公共前缀 → 复用对应的 KV Blocks
+
+例子：
+  Request A: [System Prompt][User Message A][...output]
+  Request B: [System Prompt][User Message B][...output]
+  Request C: [System Prompt][User Message C][...output]
+
+没有 Prefix Caching:
+  → A 预填充 System Prompt（消耗 GPU）
+  → B 预填充 System Prompt（浪费！和 A 一样）
+  → C 预填充 System Prompt（再次浪费！）
+
+有 Prefix Caching:
+  → A 预填充 System Prompt → 存储到 cache
+  → B 命中 System Prompt cache → 跳过预填充，直接 user message prefill
+  → C 同理命中 cache → 直接 user message prefill
+
+性能提升：
+  - TTFT（首 token 延迟）可降低 50-80%（当系统提示很长时）
+  - GPU 利用率提升，因为省下了重复的 prefill 计算
+```
+
+**Prompt Caching（API 层）——商业 AI 服务的定价优化器：**
+
+```
+OpenAI 的 Prompt Caching (2024-2026):
+  - 针对长期 system prompt、long reference documents
+  - 同一个 prompt 被连续调用时，后续调用的价格大幅下降
+  - 例如：system prompt 5000 tokens
+    - 首次调用：标准价格
+    - 后续调用（同一 prompt，间隔<60秒）：约 1/3 的价格
+  
+  工作原理：
+    API 层识别出重复的 prompt chunks → 在内部复用其预处理结果
+    本质上是在 application layer 做了类似 prefix caching 的事
+
+Claude 的 Prompt Caching:
+  - 支持更长周期的缓存（最长几分钟）
+  - 缓存命中后 input tokens 计费减半
+  - 缓存不命中时按原价收费
+
+为什么这对商业服务很重要：
+  1. 降低客户长期使用 costs → 增加留存
+  2. 激励用户使用长 system prompt（功能丰富但不怕贵）
+  3. 提高 API 提供商的 throughput（省计算资源）
+```
+
+**三者协同工作的完整链路：**
+
+```
+用户发送请求到 OpenAI API:
+  [System Prompt: 5000 tokens]
+  [User Message: 2000 tokens]
+  → Generate response
+  
+  Layer 1 (Prompt Caching): 检测到 5000 tokens system prompt 已被缓存
+    → 跳过输入数据的重复分发，节省网络和前端计算
+  
+  Layer 2 (Prefix Caching within vLLM backend): 
+    同 tenant 的其他请求也用同样的 system prompt
+    → KV Cache 中已存有前缀 blocks
+    → Prefill 阶段直接复用，TTFT 大幅降低
+  
+  Layer 3 (KV Cache during generation):
+    生成过程中每步缓存 K,V → Decode 阶段不再重复计算历史
+```
+
+**面试话术：**
+> "KV Cache 是所有 LLM 推理的基础——缓存每一步生成的 K,V 避免自回归时重算。但在生产系统中还不够。Prefix Caching 在推理引擎层识别多个请求的公共前缀，复用已计算的 KV blocks，把 TTFT 降低 50-80%。Prompt Caching 则在 API 商业层给重复系统提示降价，本质是应用层的缓存优化。三层叠加，从底层到上层全面优化。"
+
+**⭐ 面试加分项：**
+- 能清晰区分三者的作用层级和目的
+- 理解 Prefix Caching 如何通过 block table 复用 KV
+- 知道 OpenAI/Claude 的具体 Prompt Caching 计费规则差异
+- 能分析不同场景下哪种缓存收益最大
+
+</details>
+
+---
+
+### Q44: Repetition Penalty（重复惩罚）和 Frequency Penalty（频率惩罚）的原理和区别是什么？它们在代码里怎么实现？
+
+<p align="center"><a href="../../assets/illustrations/04-transformer-architecture/q44-repetition-penalty.webp" width="600" alt="重复惩罚动漫知识图：已经出现过的 token 被施加 logits 衰减，使得模型在采样时不太可能重复选择同一个词">
+<img src="../../assets/illustrations/04-transformer-architecture/q44-repetition-penalty.webp" width="600" alt="重复惩罚动漫知识图：已经出现过的 token 被施加 logits 衰减，使得模型在采样时不太可能重复选择同一个词"></a></p>
+<p align="center"><sub>🧠 图解记忆：罚的不是概率而是logits——对出现过的token降低logits值，让softmax后概率自然下降；点击图片可查看原图。</sub></p>
+
+<details>
+<summary>💡 答案要点</summary>
+
+**这两个概念经常被混用，但它们作用于 logits 的不同方式产生了不同的效果。**
+
+```
+核心原则：
+  不是修改概率分布 p(y|x)，而是在 logits 上做修改后再送入 softmax
+  penalty_applied = softmax((1 + penalty) * logit)  -- wrong concept!
+  penalty_applied = softmax(logit * factor)           -- repetition penalty
+  
+  实际上两种惩罚都是通过调整 logits 来实现的，但机制略有不同
+```
+
+**Repetition Penalty（重复惩罚）—— OpenAI/GPT 系列使用：**
+
+```
+原理：对已经出现过至少一次的 token，对其 logit 除以 penalty (penalty > 1)
+
+对于出现过的 token:
+  modified_logit = original_logit / repetition_penalty
+
+对于未出现过的 token:
+  modified_logit = original_logit (保持不变)
+
+注意：penalty > 1 时才抑制重复
+  1.0 = 不做任何事情
+  1.1~1.2 = 轻微抑制重复
+  1.5+ = 强烈抑制，可能导致输出质量下降
+```
+
+```
+工作原理示意图：
+
+原始 logits:   [2.0, 1.0, 0.5]  → softmax → [0.66, 0.24, 0.10]
+                    ↑ "the" 已经出现过
+
+Repetition Penalty = 1.1:
+修改后的 logits: [1.82, 1.0, 0.5]  → softmax → [0.63, 0.25, 0.12]
+                                                           ↑ 
+                                                        "the" 的概率从 66%→63%
+
+效果：重复 token 概率轻微降低，但不是降到零（除法不会消除，只是削弱）
+```
+
+**Frequency Penalty（频率惩罚）—— OpenAI API 也有此参数：**
+
+```
+原理：对出现过的 token 根据其出现次数做线性递减
+
+出现 n 次的 token:
+  modified_logit = original_logit - frequency_penalty * n
+
+这与 repetition penalty 的本质区别：
+  - Repetition: multiplicative (比例缩放)
+  - Frequency: additive (线性递减，随出现次数递增)
+
+这意味 frequency penalty 对多次重复的抑制更强
+而 repetition penalty 对首次和多次重复的抑制程度相同
+
+示例：同一个 token 出现了 3 次
+  Repetition Penalty (1.1):  logit /= 1.1 ≈ 0.909  (每次都一样的削弱)
+  Frequency Penalty (0.1):   logit -= 0.1 * 3 = logit - 0.3  (累积惩罚!)
+```
+
+**两者的交互和最佳实践：**
+
+```
+┌───────────────┬──────────────────────┬──────────────────────┐
+│               │   Repetition Penalty │   Frequency Penalty  │
+├───────────────┼──────────────────────┼──────────────────────┤
+│ 类型          │ Multiplicative       │ Additive             │
+│ 随次数变化    │ 不变（只要出现过）    │ 累加（越频繁罚越多）  │
+│ 副作用        │ 可能破坏整体语义连贯  │ 对高频词过度惩罚      │
+│ 推荐范围      │ 1.0 ~ 1.2            │ 0.0 ~ 0.3            │
+│ 应用场景      │ 一般对话防重复        │ 长文生成、编程        │
+└───────────────┴──────────────────────┴──────────────────────┘
+```
+
+**⚠️ 常见问题和解决方案：**
+
+1. **惩罚过高导致 nonsense output** → 降低 penalty 值，或使用 Top-P 代替纯惩罚
+2. **惩罚与 Temperature 的交互** → 高 temperature 时惩罚效果会被放大，建议 T≤0.8 时使用 moderate penalty（1.1 / 0.1）
+3. **惩罚与 Top-K/Top-P 的交互** → 顺序很重要：先惩罚 → 再 Top-K/P → 再采样
+4. **Chat Completion 中的实现细节** → 不要在 system prompt 和 few-shot examples 上应用惩罚，只对 decoder 生成的 token 做惩罚
+
+**面试话术：**
+> "Repetition Penalty 和 Frequency Penalty 都是在 logits 上做修改，然后通过 softmax 间接影响概率。前者是除法缩放（不管出现几次都一样削弱），后者是线性递减（出现越多罚得越狠）。推荐值通常是 Repetition=1.05~1.15，Frequency=0.05~0.15。关键是不要在 prompt 里已有的 token 上误加惩罚——只对模型自己生成的 token 做处理。"
+
+**⭐ 面试加分项：**
+- 理解两种惩罚在 logits 上的操作差异（乘法 vs 加法）
+- 知道为什么惩罚过高会导致输出质量急剧下降
+- 明白实际应用时要排除 system prompt 中的 token
+- 能分析惩罚参数与 Temperature、Top-P 的组合效果
+
+</details>
+
+---
+
+### Q45: LoRA 的参数效率为什么比 Full Fine-Tune 高？它适合什么场景不适合什么场景？
+
+<p align="center"><a href="../../assets/illustrations/04-transformer-architecture/q45-lora-efficiency.webp" width="600" alt="LoRA参数效率动漫知识图：冻结主模型仅微调低秩增量矩阵，训练参数量从百亿级降至百万级">
+<img src="../../assets/illustrations/04-transformer-architecture/q45-lora-efficiency.webp" width="600" alt="LoRA参数效率动漫知识图：冻结主模型仅微调低秩增量矩阵，训练参数量从百亿级降至百万级"></a></p>
+<p align="center"><sub>🧠 图解记忆：别动几十亿的主干参数，只微调几百个低秩增量——这就是参数效率的秘密；点击图片可查看原图。</sub></p>
+
+<details>
+<summary>💡 答案要点</summary>
+
+**LoRA 的核心思想：冻结预训练模型的权重，只在注意力层插入低秩分解的增量矩阵。**
+
+```
+Full Fine-Tune:
+  W_full_new = W_pretrained + ΔW     ← 更新所有参数
+  参数量 = 全部模型的参数量
+  例如 LLaMA-3-8B: 8B 参数全部更新
+  需要: 8B × 4 bytes = 32GB 梯度内存 + CPU/RAM
+
+LoRA (Low-Rank Adaptation):
+  W_lora_new = W_pretrained + ΔW_lora
+  ΔW_lora = B @ A                    ← 低秩分解
+  A: (r, d_model)                     r ≪ d_model
+  B: (d_model, r)
+   trainable parameters = d_model × r × 2
+  例如: 8B model, d_model=4096, r=8
+    → 4096 × 8 × 2 = 65,536 参数
+    → 只有约 0.0008% 的参数被更新！
+```
+
+**LoRA 的数学原理：**
+
+```
+传统 fine-tune: h = x @ W
+LoRA: h = x @ W + x @ (B @ A)
+
+其中:
+  A ∈ R^(r×d)   从低维空间映射（初始化：随机高斯）
+  B ∈ R^(d×r)   映射回高维空间（初始化：全零）
+  r 是秩（rank），典型值: 4, 8, 16, 32
+  d 是隐藏维度，如 4096 (LLaMA) 或 8192 (Llama-70B)
+
+关键设计决策:
+  1. B 初始化为 0 → 初始 ΔW = 0，不影响预训练模型
+  2. A 随机初始化 → 从零开始学习低秩表示
+  3. 推理时合并：W_merged = W_pretrained + B@A
+     → 推理零额外开销（只需一次矩阵乘法）
+```
+
+**LoRA vs QLoRA vs Full Fine-Tune 详细对比：**
+
+```
+┌──────────────────┬───────────────┬───────────────┬──────────────┐
+│                  │  Full FT      │  LoRA         │  QLoRA       │
+├──────────────────┼───────────────┼───────────────┼──────────────┤
+│ 可训练参数        │ 全部           │ 仅低秩增量     │ 仅低秩增量    │
+│                  │ (8B → 8B)     │ (8B → 64KB)   │ (8B → 64KB)  │
+│ 显存占用          │ ~32GB+ (FP16) │ ~8-16GB       │ ~6-12GB      │
+│ 硬件要求          │ 多卡 A100/H100│ 单卡 A100 40G │ 单卡 A100 24G│
+│ 质量             │ 最高           │ 接近           │ 接近         │
+│ 速度(训练)        │ 慢            │ 快            │ 最快         │
+│ 部署灵活度        │ 低(整包部署)   │ 高(轻量adapter)│ 高           │
+│ 多任务切换        │ 需全量保存     │ 只需几MB adapter│ 只需几MB     │
+└──────────────────┴───────────────┴───────────────┴──────────────┘
+
+QLoRA 的关键技术创新：
+  ① 4-bit NormalFloat (NF4) 量化基座模型
+  ② Double Quantization 进一步压缩量化常数
+  ③ Paged Optimizer 分页优化器状态
+  ④ LoRA adapter 在 FP16 训练
+  → 8B 模型可以用 24GB 显存训练！（原来需要 ~80GB+）
+```
+
+**LoRA 的最佳实践和注意事项：**
+
+```
+推荐配置（基于 HuggingFace PEFT + transformers）:
+
+1. target_modules 选择：
+   只加在 attention 投影层：q_proj, k_proj, v_proj, o_proj
+   实测：仅 attention 模块就达到了 ~80% 的全量微调效果
+   加上 FFN 后可达 ~95%
+
+2. rank (r) 的选择：
+   r=4: 极简，适合相似领域迁移
+   r=8: 通用默认值，性价比最优
+   r=16: 适合跨领域适配（如从通用到医疗）
+   r>=32: 通常边际效益递减
+
+3. alpha 的选择：
+   α = 2*r (常见选择)
+   α=r: 保守，更接近原始权重
+   α>2r: 更激进的学习率，可能不稳定
+```
+
+**LoRA 不适合的场景：**
+
+```
+❌ 不适合 LoRA 的情况：
+  1. 需要学习全新领域的知识（如医学、法律专业术语）
+     → LoRA 表达能力有限，无法充分学习新分布
+  2. 极度需要高质量的多语言适配
+     → 各语言间存在大量词汇和语法差异
+  3. 对模型输出有极高精度要求的场景
+     → 如科学计算、精确数值预测
+  4. 数据量极小（<1000 条）
+     → 可能需要 prompt engineering 或 few-shot learning
+```
+
+**LoRA 适合的场景：**
+
+```
+✅ 最适合 LoRA 的情况：
+  1. 领域微调（通用模型 → 垂直领域）
+  2. 指令跟随（Instruction Following）
+  3. 多语言适配（中英双语等中等差异场景）
+  4. 快速原型验证
+  5. 多租户/个性化（一套基座 + N 个小 adapter = N 个专用模型）
+```
+
+**2026 年的演进：Adapters 的新形态：**
+
+```
+LoRA 的局限性推动了多种变体：
+  1. DoRA (Weight-Decomposed Low-Rank Adaptation): 将权重重分解为幅度和方向
+  2. AdaLoRA (Adaptive Ranking): rank 动态分配给不同层
+  3. LoHA / LoKA (Hadamard/Kronecker variants): 参数量更少
+  4. VeRA (Vector-based Random Matrix Adaptation): 只用两个向量即可适配，参数量仅为 LoRA 的万分之一
+```
+
+**面试话术：**
+> "LoRA 的巧妙之处在于低秩分解——一个 8B 模型的 adapter 只有几万参数，占总量不到 0.001%。推理时 B@A 可以合并到 W 中，零额外开销。QLoRA 在此基础上把基座模型量化到 4-bit，让消费级显卡也能训练 LLM。适合做领域迁移和指令微调，但不适合需要全新知识学习或极高精度要求的场景。2026 年 LoRA 的变体（DoRA、AdaLoRA、VeRA）在稳定性和效率上继续进化。"
+
+**⭐ 面试加分项：**
+- 能手推 LoRA 的前向传播公式 h = xW + xBA
+- 理解为什么 B 初始化为 0（保持训练起点不破坏预训练）
+- 知道 LoRA 主要应该加在哪些模块（attention > FFN > embedding）
+- 了解 QLoRA 的四项技术创新及其各自解决的问题
+
+</details>
+
+---
+
 **上一模块：** [RAG 系统](../03-rag-system/)
 **下一模块：** [AI Agent 基础](../05-ai-agent-basics/)
 
@@ -3861,4 +4519,4 @@ print(f\"Sparsity: {sparsity:.4f} ({sparsity*100:.2f}% of full)\")
 
 ---
 
-*版本: v3.139 | 更新: 2026-10-26 | by 二狗子 🐕*
+*版本: v3.140 | 更新: 2026-12-16 | by 二狗子 🐕*
