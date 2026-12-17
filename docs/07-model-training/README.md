@@ -1,10 +1,10 @@
 # 🎓 大模型微调与训练面试题
 
-> **面试优先顺序（通用 AI 应用开发岗位）**：Q1、Q3、Q4、Q5、Q6、Q7、Q8、Q10、Q13、Q18、Q19、Q20。其余题目用于进阶或特定岗位拓展；实际频率会随岗位和面试轮次变化，产品版本资讯不应当作通用必考题。
+> **面试优先顺序（通用 AI 应用开发岗位）**：Q1、Q3、Q4、Q5、Q6、Q7、Q8、Q10、Q13、Q18、Q19、Q20、Q30、Q31。其余题目用于进阶或特定岗位拓展；实际频率会随岗位和面试轮次变化，产品版本资讯不应当作通用必考题。
 
 > **难度：** ⭐⭐⭐⭐
-> **更新：** 2026-09-01
-> **考点：** LoRA、RLHF、DPO、微调策略、训练优化、知识编辑、推理蒸馏、TRL v1.0
+> **更新：** 2026-12-18
+> **考点：** LoRA、RLHF、DPO、ORPO、KTO、微调策略、训练优化、知识编辑、推理蒸馏、TRL v1.0、Scaling Law
 
 ## 📋 目录
 
@@ -16,6 +16,7 @@
 6. [后训练与分布式训练进阶](#六后训练与分布式训练进阶)
 7. [知识编辑与推理蒸馏](#七知识编辑与推理蒸馏)
 8. [推理模型训练进阶](#八推理模型训练进阶)
+9. [对齐技术演进与 Scaling Law](#九对齐技术演进与-scaling-law)
 
 ## 一、微调基础概念
 
@@ -2089,7 +2090,499 @@ Badcase 数据集
 
 ---
 
+## 九、对齐技术演进与 Scaling Law
+
+### Q30: ORPO 是什么？它如何把 SFT 和对齐合并到一步？
+
+<p align="center">
+  <a href="../../assets/illustrations/07-model-training/q30-orpo.webp">
+    <img src="../../assets/illustrations/07-model-training/q30-orpo.webp" width="760" alt="ORPO 联合 SFT + 偏好优化的单步训练流程对比图">
+  </a>
+</p>
+<p align="center"><sub>🧠 图解记忆：ORPO 用同一个损失函数同时做指令跟随和偏好对齐——省掉参考模型，一半显存。</sub></p>
+<details>
+<summary>💡 答案要点</summary>
+
+**ORPO = Odds Ratio Preference Optimization（赔率比偏好优化）**—由 Hunyuan（腾讯）提出。
+
+**核心创新：** 把 SFT（有监督微调）和 DPO 式的偏好优化融合到**同一个训练步骤**中。
+
+```
+传统 RLHF/DPO 流水线：
+  SFT 训练 → 冻结参考模型 → DPO 训练（需要参考模型）
+  资源：加载 N+1 个模型实例
+
+ORPO 流水线：
+  SFT + 偏好优化 = 一次训练
+  资源：只需 1 个模型实例
+```
+
+**数学原理（简化版）：**
+
+ORPO 的损失由两部分组成：
+
+```
+L_ORPO = L_SFT + λ · L_preference
+
+其中 L_preference = -log(σ(log π_θ(y_chosen|x) - log π_θ(y_rejected|x)))
+
+与传统 DPO 的关键区别：
+- 不使用参考模型 π_ref
+- 直接把 chosen/rejected 的对数概率差作为目标
+- SFT 交叉熵损失自然充当正则化项
+```
+
+**ORPO vs DPO 对比：**
+
+| 维度 | DPO | ORPO |
+|------|-----|------|
+| 参考模型 | 必须加载 | 不需要 |
+| 显存占用 | 基准 | ~50%（省了参考模型） |
+| 训练速度 | 快 | 更快（少了参考模型前向传播） |
+| 效果 | 好 | 接近甚至超过 DPO（尤其小数据集） |
+| 超参数 | β 需要调 | 少了 β，更简单 |
+| 数据量要求 | 需一定偏好对数量 | 小数据集效果更好 |
+
+**何时选 ORPO：**
+- 算力有限、只能加载一个模型实例
+- 偏好数据量不大（<10K 对）
+- 追求快速迭代（A/B 测试不同 β）
+- 不想单独跑一轮 SFT 再做 DPO
+
+**面试话术：**
+> "ORPO 最聪明的设计是取消了参考模型——DPO 需要一个冻结的参考模型来计算概率比值，ORPO 直接用当前模型自己的 chosen/rejected 对数概率差来做优化。这省了将近一半显存，而且在小数据集上效果往往更好。2026 年很多团队默认从 ORPO 开始尝试对齐。"
+
+</details>
+
+---
+
+### Q31: KTO（Kahneman-Tversky Optimization）和 DPO 有什么区别？什么时候用 KTO？
+
+<p align="center">
+  <a href="../../assets/illustrations/07-model-training/q31-kto.webp">
+    <img src="../../assets/illustrations/07-model-training/q31-kto.webp" width="760" alt="KTO 基于个体效用估计的偏好优化对比图">
+  </a>
+</p>
+<p align="center"><sub>🧠 图解记忆：DPO 需要配对（好/差），KTO 只需要点赞/踩——适合产品内收集的二元反馈。</sub></p>
+<details>
+<summary>💡 答案要点</summary>
+
+**KTO = Kahneman-Tversky Optimization（卡尼曼-特沃斯基优化）**—以行为经济学中的前景理论命名。
+
+**核心思想：** 不需要成对的 chosen/rejected，只需要每个回答的**单个评分**（如 user thumbs-up/down）就可以训练。
+
+```
+DPO 需要的数据格式：
+{prompt, chosen_answer, rejected_answer}  ← 必须配对
+
+KTO 需要的数据格式：
+{prompt, answer, label}  ← label ∈ {0, 1}（喜欢/不喜欢）
+```
+
+**为什么叫 Kahneman-Tversky？**
+
+借鉴了行为经济学中的「价值函数」概念——人们对同一件事的评估不是线性的，而是相对于某个「参照点」是非对称的。
+
+```
+DPO 优势估计：
+  adv(x,y) ∝ log π(y|x) - log π_ref(y|x)   （配对比较）
+
+KTO 效用估计：
+  u(x,y) = μ + (log π(y|x)/log π_ref(y|x) - μ)  （个体偏离均值）
+```
+
+**KTO vs DPO 对比：**
+
+| 维度 | DPO | KTO |
+|------|-----|-----|
+| 数据格式 | 成对偏好（chosen/rejected） | 个体标签（thumbs-up/down） |
+| 数据采集 | 人工标注两两对比 | 用户直接交互反馈 |
+| 效率利用 | 每对产生 1 个梯度信号 | 每个样本独立产生梯度信号 |
+| 适用场景 | 高质量标注偏好集 | 大规模在线用户反馈 |
+| 实现复杂度 | 中等 | 略高（需要设定 μ 目标值） |
+
+**何时用 KTO：**
+- 只有产品内的 thumbs-up/down 反馈（无配对）
+- 数据量大但每条只有一个标签
+- 想快速利用线上用户反馈数据
+
+**限制：**
+- μ（期望效用）需要仔细校准，设错会影响整个训练
+- 极端情况下可能不如 DPO 稳定
+
+**面试话术：**
+> "KTO 的最大优势是不需要成对标注数据。我们在产品上线后自然积累了大量 thumbs-up/down 反馈，但从未做过两两对比标注。KTO 让我们可以直接把这些数据拿来训练，而不需要做额外的标注工作。虽然 μ 参数需要调试，但一旦调好，效果可以和 DPO 媲美。"
+
+</details>
+
+---
+
+### Q32: Scaling Law 是什么？Chinchilla 规则的 1:20 配比是怎么来的？
+
+<p align="center">
+  <a href="../../assets/illustrations/07-model-training/q32-scaling-law.webp">
+    <img src="../../assets/illustrations/07-model-training/q32-scaling-law.webp" width="760" alt="Scaling Law 参数量与数据量的最优分配曲线对比图">
+  </a>
+</p>
+<p align="center"><sub>🧠 图解记忆：大模型训练中，加数据和加参数都有收益递减；Chinchilla 给出了最佳配比 1:20 tokens。</sub></p>
+<details>
+<summary>💡 答案要点</summary>
+
+**Scaling Law = 缩放定律**——描述了模型规模、数据量和计算量之间的关系规律。
+
+**三个经典缩放定律（依次演进）：**
+
+```
+Kaplan et al. (2020): Loss ∝ N^(-α)  （幂律下降）
+Chinchilla (2022): 确定最优 N:D 比例
+PaLM (2022): 验证并扩展规律
+```
+
+**Chinchilla 规则的核心发现：**
+
+```
+OPTIMAL_DATA_TOKENS = OPTIMAL_PARAM_COUNT * 20  # 1:20 比率
+
+# 具体示例：
+7B 模型 → 建议 140B tokens 的训练数据
+70B 模型 → 建议 1.4T tokens 的训练数据
+```
+
+**为什么之前都错了？**
+
+| 时期 | 做法 | 问题 |
+|------|------|------|
+| GPT-3 / BERT 时代 | 大参数 + 少数据 | 过拟合，数据不足 |
+| Early days | 追求最大参数量 | 计算浪费在饱和区域 |
+| Chinchilla | 参数和数据等比例缩放 | 同样的 FLOPs 下质量提升 4x |
+
+**Chinchilla 规则的正确理解（避坑点）：**
+
+> ⚠️ **误区：**「1:20 是全球通用的铁律」
+
+> ✅ **真相：** 1:20 是在 Chinchilla 实验条件下（固定 FLOPs budget、特定架构、英文为主语料）的经验结论。对不同语言、不同领域、不同任务，最佳比例可能有显著差异。
+
+**关键影响因素：**
+
+```
+N_p: 模型参数量
+N_d: 训练 token 数
+C: 总计算预算（FLOPs ≈ 6·N_p·N_d）
+
+约束条件影响最优比例：
+- 多语言语料 → 可能需要更高 N_d（更多样本）
+- 高噪声数据 → 需要更高的 N_d（冗余补偿）
+- 代码/数学等精确领域 → 可能需要更高的 N_p
+- 预训练阶段 vs 微调阶段 → 完全不同的规则
+```
+
+**实际应用中的调整：**
+
+```python
+# 保守策略（推荐多数团队）
+params_in_B = 7
+recommended_tokens = params_in_B * 20 * 1e9
+# 7B → 140B tokens
+
+# 如果数据质量好、领域专业 → 增加数据
+if domain_specific_data_quality == 'high':
+    recommended_tokens *= 1.5
+
+# 如果是预训练阶段（而非微调）→ 可以大幅增加数据
+if stage == 'pretraining':
+    recommended_tokens *= 2.0
+
+print(f"推荐训练量: {recommended_tokens/1e9:.0f}B tokens")
+```
+
+**面试话术：**
+> "Scaling Law 告诉我们模型质量和规模之间存在幂律关系。Chinchilla 的最优贡献是用同样算力的前提下，证明了'平衡加大参数和数据'比'只加参数'效果好 4 倍。但我不会把 1:20 当教条——不同语言和领域会有偏移，关键是理解背后的趋势而不是硬套数字。"
+
+</details>
+
+---
+
+### Q33: Reward Model 的长度偏差（Length Bias）是什么？如何缓解？
+
+<p align="center">
+  <a href="../../assets/illustrations/07-model-training/q33-length-bias.webp">
+    <img src="../../assets/illustrations/07-model-training/q33-length-bias-mitigation.webp" width="760" alt="奖励模型长度偏差及其缓解方法的示意对比图">
+  </a>
+</p>
+<p align="center"><sub>🧠 图解记忆：RM 天然偏爱长回答，会导致 RLHF 后模型变话痨——需要用长度归一化来对抗。</sub></p>
+<details>
+<summary>💡 答案要点</summary>
+
+**长度偏差 = 奖励模型天然倾向于给更长输出更高的分数，无论内容是否真正更好。**
+
+这是 RLHF 中最常见也最容易被忽视的工程陷阱。
+
+**症状表现：**
+
+```
+训练前（SFT 模型）：
+  Q: 北京是中国的首都吗？
+  A: 是的。
+  RM 得分：7.2
+
+RLHF 训练后：
+  Q: 北京是中国的首都吗？
+  A: 是的，中国的首都是北京。这是一个广为人知的事实。
+  RM 得分：8.5
+  
+  Q: 北京是中国的首都吗？
+  A: 是的，北京。中国的。
+  RM 得分：6.8
+  
+→ 模型学会了写废话刷分！
+```
+
+**根因分析：**
+
+```
+1. 训练数据偏差：人类标注员通常觉得"详细的回答更好"
+2. 评估偏差：RM 在训练时看到的是更多字的回答被选了
+3. 反馈循环：RLHF 训练后模型更爱写长文 → 产生更多长文数据 → RM 进一步强化偏好
+```
+
+**缓解方法（按有效性排序）：**
+
+```
+方法1: 长度惩罚（最简单有效）
+  修改奖励公式:
+  R_final(x,y) = R_RM(x,y) - λ × length(y)
+  其中 λ 通常在 0.1~0.5 之间调节
+
+方法2: 长度归一化
+  将 RM 得分除以输出长度（标准化处理）
+  R_normalized(x,y) = R_RM(x,y) / max_length
+
+方法3: 训练去偏数据
+  主动构造相同长度但质量不同的对比样本
+  在偏好集中控制长度的方差
+
+方法4: KL 约束调强
+  提高 β 值（KL 惩罚系数），迫使模型不偏离参考模型太远
+```
+
+**工程实践（TRL/Guidance 示例）：**
+
+```python
+from guidance import gen
+
+response = gen(max_tokens=1024)
+
+# 原始 RM 分数
+rm_score = reward_model(prompt, response)
+
+# 长度惩罚
+penalty_lambda = 0.2
+final_reward = rm_score - penalty_lambda * len(response.split())
+
+print(f"原始RM得分: {rm_score:.2f}")
+print(f"最终奖励: {final_reward:.2f}")
+```
+
+**面试话术：**
+> "这是我最常被追问的实践问题之一。奖励模型本身没有内置'简洁性'概念，人类的标注习惯又加剧了这个偏见。我的解法是三层：第一层加长度惩罚，第二层在做偏好数据时控制长度方差，第三层在 PPO 里适当调高 KL 惩罚。这三层结合起来可以把'话痨效应'控制在可接受范围内。"
+
+</details>
+
+---
+
+### Q34: GaLore（Low-Rank Gradient Optimizer）是什么？它如何让训练更高效？
+
+<p align="center">
+  <a href="../../assets/illustrations/07-model-training/q34-galore.webp">
+    <img src="../../assets/illustrations/07-model-training/q34-galore.webp" width="760" alt="GaLore 低秩投影梯度的内存节省机制示意图">
+  </a>
+</p>
+<p align="center"><sub>🧠 图解记忆：Adam 优化器的二阶状态占一半显存；GaLore 用低秩近似代替全部梯度矩阵，省内存又不降精度。</sub></p>
+<details>
+<summary>💡 答案要点</summary>
+
+**GaLore = Low-Rank Gradient Optimizer（低秩梯度优化器）**—清华大学提出。
+
+**核心洞察：** 优化器状态（尤其是 Adam 的第二矩估计）的**实际秩很低**，可以用低秩分解大幅节省显存，几乎不影响收敛。
+
+```
+传统 Adam 优化器状态（每张卡）：
+  一阶动量（m）: 与参数同等大小
+  二阶动量（v）: 与参数同等大小
+  总计: 2x 参数量
+  
+以 7B 模型为例:
+  m: 14GB (FP16)
+  v: 14GB (FP16)
+  优化器总显存: 28GB
+```
+
+**GaLore 的做法：**
+
+```
+Step 1: 计算全尺寸梯度 G
+Step 2: 对 G 做截断 SVD → U · Σ · V^T
+Step 3: 只保留 top r 个奇异值（如 r = 0.01 × min(rows, cols)）
+Step 4: 用低秩近似进行参数更新
+Step 5: 每次更新后将参数重新投影回全空间
+```
+
+```
+GaLore 优化器状态（7B 模型）:
+  m 的低秩版本: ~0.28GB (r=100)
+  v 的低秩版本: ~0.28GB (r=100)
+  优化器总显存: ~0.56GB
+  
+相比传统 Adam: 节省约 98%! (仅优化器状态部分)
+```
+
+**GaLore vs 传统优化器对比：**
+
+| 维度 | GaLore | Adam (完整) |
+|------|--------|-------------|
+| 优化器显存 | ~0.5GB (7B) | ~28GB (7B) |
+| GPU 利用率 | >90% | 可能受限于优化器显存 |
+| 收敛速度 | 几乎无损失 | 基准 |
+| 实现复杂度 | 中高（需 SVD 分解） | 低 |
+| 兼容性 | 可与 LoRA/QLoRA 结合 | 基准 |
+
+**实际应用建议：**
+
+```python
+# GaLore 配置（Hugging Face Accelerate 集成）
+config = {
+    'update_proj_gap': 200,       # 每隔200步重新计算SVD
+    'scale': 1.0,                 # 缩放系数
+    'proj_clip': 0.01,            # SVD裁剪阈值
+    'rank': 256                   # 低秩维度
+}
+
+# 可以与 Deepspeed ZeRO-3 配合使用
+# 进一步降低通信开销
+```
+
+**何时推荐 GaLore：**
+- 全参数微调且显存紧张
+- 需要更大的 batch size 或 sequence length
+- 分布式训练中通信是瓶颈
+- 与 DeepSpeed ZeRO-3 组合使用时效果最好
+
+**面试话术：**
+> "GaLore 的核心思路很优雅——既然优化器状态的本质秩很低，就不需要保存完整的矩阵。这在 70B+ 模型的全参数微调中特别有用，能把优化器显存从数百 GB 降到几十 GB，让你能用更多的 GPU 来加速训练，或者让原本不可行的全参数微调变得可行。"
+
+</details>
+
+---
+
+### Q35: LoRA 权重怎么初始化？推理时 LoRA 和原模型如何合并？
+
+<p align="center">
+  <a href="../../assets/illustrations/07-model-training/q35-lora-init-merge.webp">
+    <img src="../../assets/illustrations/07-model-training/q35-lora-init-merge.webp" width="760" alt="LoRA 零初始化与训练后权重合并机制示意图">
+  </a>
+</p>
+<p align="center"><sub>🧠 图解记忆：权重增量初始为零不破坏基座模型；训练完合并进原权重后推理零额外开销。</sub></p>
+<details>
+<summary>💡 答案要点</summary>
+
+**LoRA 的初始化策略直接影响训练稳定性和迁移能力。**
+
+**标准初始化（PEFT 库默认）：**
+
+```
+A 矩阵（从 A 映射到低维）: Kaiming uniform
+B 矩阵（从低维映射回）: 零初始化
+
+W' = W + BA
+
+初始时 B = 0，所以 W' = W + 0×A = W
+→ 训练开始时模型的输出与原始模型完全一致
+→ 保证训练从"零起点"开始，不会有随机扰动
+```
+
+**为什么要零初始化 B？**
+
+```
+如果不初始化 B 为 0：
+  - 训练一开始就改变了模型的行为
+  - 容易与预训练权重产生冲突
+  - 需要更小的学习率和更长的 warmup
+
+初始化 B 为 0：
+  - 从零开始学习增量
+  - 可以安全地叠加多个 LoRA 适配器
+  - 训练更稳定，warmup 可以更短
+```
+
+**推理时的权重合并：**
+
+```
+训练时（两个独立路径）:
+  输入 → 原始层（冻结） → 路径1 输出
+        ↓
+        LoRA 层（可训练）→ 路径2 输出
+        ↓
+  最终 = 路径1 + 路径2
+
+推理时（合并后零开销）:
+  W_merged = W + BA  （一次性完成）
+  输入 → 合并后的层 → 输出
+  
+  推理延迟和原始模型完全一样，零额外开销！
+```
+
+**合并的代码实现：**
+
+```python
+from peft import PeftModel
+import torch
+
+# 方法1: PEFT 库自动合并（推荐）
+model = PeftModel.from_pretrained(model, "lora_checkpoint")
+merged_model = model.merge_and_unload()  # 得到合并后的模型
+merged_model.save_pretrained("merged_lora_model")
+
+# 方法2: 手动合并
+with torch.no_grad():
+    for name, module in model.named_modules():
+        if hasattr(module, 'lora_A') and hasattr(module, 'lora_B'):
+            original_weight = module.original_module.weight
+            lora_delta = (module.lora_B.weight.float() @ 
+                         module.lora_A.weight.float()).transpose(0, 1)
+            merge_alpha = module.scaling
+            module.original_module.weight.copy_(
+                original_weight + lora_delta * merge_alpha
+            )
+```
+
+**多 LoRA 切换的考虑：**
+
+```
+如果你有多个任务 LoRA（客服、翻译、摘要）：
+
+策略A: 始终合并后加载 — 方便部署，但切换需要 reload
+策略B: 运行时叠加 — 灵活切换，但推理略慢
+  output = base_output + α₁·B₁·A₁·x + α₂·B₂·A₂·x
+
+选择建议:
+  - 生产环境: 策略A（合并后部署）
+  - 研究/探索: 策略B（动态切换比较）
+  - 混合: 预合并常用组合（如客服+翻译的组合 LoRA）
+```
+
+**面试话术：**
+> "LoRA 的零初始化是保证训练稳定的关键——它确保训练开始时模型的行为不变，从零开始学增量。而训练完成后可以通过 W+BA 合并回原权重，推理时零额外开销，这是 LoRA 比 Adapter 更好的一个重要原因：Adapter 必须在推理时执行额外的计算，而合并后的 LoRA 完全透明。"
+
+</details>
+
+---
+
 ## 📝 更新记录
+
+| 日期 | 更新内容 |
+|------|----------|
+| **2026-12-18** | 新增 Q30–Q35：ORPO（SFT+对齐单步）、KTO（二元标签无需配对）、Scaling Law & Chinchilla 1:20、Reward Model 长度偏差与缓解、GaLore 低秩梯度优化器、LoRA 初始化与推理合并（+6题） |
+| 2026-09-01 | 新增 Q25-Q29：RLVR原理与DeepSeek-R1路线、Post-Training流水线选型、RL训练不稳定排查、拒绝采样与DPO/GRPO对比、在线训练闭环 |
 
 | 日期 | 更新内容 |
 |------|----------|
