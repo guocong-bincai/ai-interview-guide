@@ -104,7 +104,7 @@
   </tr>
 </table>
 
-<p align="center"><b>01–28 共 28 个专题、740 道题，现已全部完成逐题配图。</b></p>
+<p align="center"><b>01–28 共 28 个专题、746 道题，现已全部完成逐题配图。</b></p>
 
 <p align="center">
   <a href="docs/01-basic-concepts/">01 LLM 基础</a> ·
@@ -268,14 +268,14 @@ flowchart LR
 
 ## 📚 题库导航
 
-共 **28 个专题、740 道题**。点击分类展开完整目录。
+共 **28 个专题、746 道题**。点击分类展开完整目录。
 
 <details open>
 <summary><b>🧠 基础与模型</b> · 6 个专题 / 174 道题</summary>
 <br>
 
 - [01 · LLM 基础](docs/01-basic-concepts/) — Token、解码、Embedding、训练阶段、模型结构基础
-- [02 · Prompt Engineering](docs/02-prompt-engineering/) — Prompt、上下文设计、结构化输出与评测
+- [02 · Prompt Engineering](docs/02-prompt-engineering/) — Prompt、上下文设计、结构化输出与评测（含 Q48-Q53）
 - [Transformer 架构](docs/04-transformer-architecture/) — Attention、位置编码、归一化与架构演进
 - [07 · 模型训练](docs/07-model-training/) — LoRA、数据、训练、对齐与评估
 - [08 · 推理优化](docs/08-inference-optimization/) — KV Cache、量化、批处理与推测解码
